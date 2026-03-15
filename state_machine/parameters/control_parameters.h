@@ -15,6 +15,16 @@
 
 using namespace types;
 
+// ===== PIE Combined Model 部署常數 =====
+static constexpr int OBS_DIM               = 45;    ///< 單步觀測維度 (base_ang_vel:3 + gravity:3 + cmd:3 + joint_pos:12 + joint_vel:12 + actions:12)
+static constexpr int ACTION_DIM            = 12;    ///< 動作空間維度 (12 個關節)
+static constexpr int PIE_PROPRIO_HIST_LEN  = 10;    ///< proprio_history 歷史步數 (H1)
+static constexpr int PIE_GRU_HIDDEN_DIM    = 128;   ///< GRU 隱藏狀態維度
+static constexpr int PIE_DEPTH_H2          = 2;     ///< depth_history 幀數
+static constexpr int PIE_DEPTH_C           = 1;     ///< 深度通道數
+static constexpr int PIE_DEPTH_H           = 64;    ///< 深度影像高度
+static constexpr int PIE_DEPTH_W           = 64;    ///< 深度影像寬度
+
 class ControlParameters
 {
 private:

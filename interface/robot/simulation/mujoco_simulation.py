@@ -20,6 +20,13 @@ CTRL_PORT = 30010
 USE_VIEWER = True
 DT = 0.001
 RENDER_INTERVAL = 10
+DEPTH_H = 64
+DEPTH_W = 64
+HEIGHT_SCAN_H = 23
+HEIGHT_SCAN_W = 15
+HEIGHT_SCAN_SIZE_X = 1.6
+HEIGHT_SCAN_SIZE_Y = 1.0
+DEPTH_UPDATE_HZ = 50
 
 URDF_INIT = {
     "lite3": np.array([0, -1.35453, 2.54948] * 4, dtype=np.float32)
@@ -68,6 +75,10 @@ class MuJoCoSimulation:
         self.last_base_linvel = np.zeros((3, 1), np.float64)
         self.timestamp = 0.0
         self.last_print_time = 0  # Track last print time
+
+        # Depth generation / transport
+        self.depth_update_interval = max(1, int(round(1.0 / (DT * DEPTH_UPDATE_HZ))))
+        self.last_depth_frame = np.zeros((1, DEPTH_H, DEPTH_W), dtype=np.float32)
 
         print(f"[INFO] MuJoCo model loaded, dof = {self.dof_num}")
 
@@ -203,6 +214,78 @@ class MuJoCoSimulation:
         yaw = np.arctan2(t3, t4)
         return np.array([roll, pitch, yaw], dtype=np.float32)
 
+    def _height_scan_grid(self):
+        """Create body-centered scan grid in local XY plane (23x15)."""
+        xs = np.linspace(-HEIGHT_SCAN_SIZE_X / 2.0, HEIGHT_SCAN_SIZE_X / 2.0, HEIGHT_SCAN_H)
+        ys = np.linspace(-HEIGHT_SCAN_SIZE_Y / 2.0, HEIGHT_SCAN_SIZE_Y / 2.0, HEIGHT_SCAN_W)
+        return xs, ys
+
+    def _get_height_scan(self):
+        """Generate pseudo height scan via downward rays and return (345,)."""
+        base_pos = self.data.qpos[0:3].astype(np.float64)
+        base_quat = self.data.qpos[3:7].astype(np.float64)
+        _, _, yaw = self.quaternion_to_euler(base_quat)
+
+        c = np.cos(yaw)
+        s = np.sin(yaw)
+        R_yaw = np.array([[c, -s, 0.0],
+                          [s,  c, 0.0],
+                          [0.0, 0.0, 1.0]], dtype=np.float64)
+
+        xs, ys = self._height_scan_grid()
+        ray_dir = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+
+        scan_vals = np.zeros((HEIGHT_SCAN_H * HEIGHT_SCAN_W,), dtype=np.float32)
+        idx = 0
+        sensor_height = 0.35
+
+        for x in xs:
+            for y in ys:
+                local_pt = np.array([x, y, sensor_height], dtype=np.float64)
+                ray_org = base_pos + R_yaw @ local_pt
+
+                geomid = np.array([-1], dtype=np.int32)
+                dist = mujoco.mj_ray(
+                    self.model,
+                    self.data,
+                    ray_org,
+                    ray_dir,
+                    None,
+                    1,
+                    -1,
+                    geomid,
+                )
+
+                if dist < 0:
+                    # no hit: treat as flat far field
+                    hit_z = base_pos[2] - 1.0
+                else:
+                    hit_z = ray_org[2] - dist
+
+                # base-relative height difference (as requested)
+                scan_vals[idx] = np.float32(base_pos[2] - hit_z)
+                idx += 1
+
+        return scan_vals
+
+    def _height_scan_to_depth(self, height_scan):
+        """Bilinear-like resize from 23x15 scan to (1,64,64) without extra deps."""
+        grid = height_scan.reshape(HEIGHT_SCAN_H, HEIGHT_SCAN_W)
+
+        x_old = np.linspace(0.0, 1.0, HEIGHT_SCAN_W)
+        x_new = np.linspace(0.0, 1.0, DEPTH_W)
+        tmp = np.empty((HEIGHT_SCAN_H, DEPTH_W), dtype=np.float32)
+        for i in range(HEIGHT_SCAN_H):
+            tmp[i, :] = np.interp(x_new, x_old, grid[i, :]).astype(np.float32)
+
+        y_old = np.linspace(0.0, 1.0, HEIGHT_SCAN_H)
+        y_new = np.linspace(0.0, 1.0, DEPTH_H)
+        out = np.empty((DEPTH_H, DEPTH_W), dtype=np.float32)
+        for j in range(DEPTH_W):
+            out[:, j] = np.interp(y_new, y_old, tmp[:, j]).astype(np.float32)
+
+        return out.reshape(1, DEPTH_H, DEPTH_W)
+
     def _send_robot_state(self, step: int):
         # IMU
         q_world = self.data.qpos[3:7]
@@ -215,7 +298,7 @@ class MuJoCoSimulation:
         dq = self.data.qvel[6:6+self.dof_num]
         tau = self.input_tq.flatten()
 
-        # Pack and send
+        # Base (legacy) payload: 1d + 45f
         payload = np.concatenate((
             np.array([self.timestamp], dtype=np.float64),
             np.asarray(rpy, dtype=np.float32),
@@ -225,6 +308,19 @@ class MuJoCoSimulation:
             dq.astype(np.float32),
             tau.astype(np.float32)
         ))
+
+        # Depth update at 50Hz, then reuse last frame between updates.
+        if step % self.depth_update_interval == 0:
+            height_scan = self._get_height_scan()
+            self.last_depth_frame = self._height_scan_to_depth(height_scan)
+
+        # Backward-compatible strategy:
+        # - 50Hz: send extended packet (legacy + depth)
+        # - others: send legacy packet only
+        send_extended = (step % self.depth_update_interval == 0)
+        if send_extended:
+            payload = np.concatenate((payload, self.last_depth_frame.reshape(-1).astype(np.float32)))
+
         fmt = "1d" + f"{len(payload)-1}f"
         try:
             self.send_sock.sendto(struct.pack(fmt, *payload), 

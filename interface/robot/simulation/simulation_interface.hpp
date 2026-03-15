@@ -19,6 +19,10 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <algorithm>
+#include <numeric>
+
+#include "parameters/control_parameters.h"
 
 
 namespace interface{
@@ -27,13 +31,19 @@ namespace interface{
             double run_time_=0;
             Vec3f omega_body_, rpy_, acc_;
             VecXf joint_pos_, joint_vel_, joint_tau_;
+            VecXf depth_img_;
             bool start_thread_flag_ = false;
             std::thread sim_thread_, send_thread_;
+            bool depth_packet_received_ = false;
+
+            static constexpr int kStateFloatNum = 45;
+            static constexpr int kDepthElemNum = PIE_DEPTH_H * PIE_DEPTH_W;
         public:
         SimulationInterface(const std::string& name, int dof_num=12):RobotInterface(name, dof_num){
             joint_pos_ = VecXf::Zero(dof_num_);
             joint_tau_ = VecXf::Zero(dof_num_);
             joint_vel_ = VecXf::Zero(dof_num_);
+            depth_img_ = VecXf::Zero(kDepthElemNum);
 
             joint_cmd_ = MatXf::Zero(dof_num_, 5);
 
@@ -62,6 +72,9 @@ namespace interface{
         }
         virtual VecXf GetContactForce() {
             return VecXf::Zero(4);
+        }
+        virtual VecXf GetDepthImage() {
+            return depth_img_;
         }
         virtual void SetJointCommand(Eigen::Matrix<float, Eigen::Dynamic, 5> input){
             // (current torque, not last torque, video content slip of the tongue)
@@ -128,9 +141,14 @@ namespace interface{
                 return ;
             }
 
-            // 接收数据
-            char buffer[1024]={0};
-            float data[47]={0};
+            // 接收数据（兼容兩種封包）
+            // legacy: [1 double timestamp][45 floats]
+            // new:    [1 double timestamp][45 floats][4096 floats depth]
+            constexpr size_t kLegacyBytes = sizeof(double) + kStateFloatNum * sizeof(float);
+            constexpr size_t kDepthBytes = kDepthElemNum * sizeof(float);
+            constexpr size_t kMaxBytes = kLegacyBytes + kDepthBytes;
+            char buffer[kMaxBytes] = {0};
+            float state_data[kStateFloatNum] = {0};
             struct sockaddr_in clientAddr;
             socklen_t clientAddrLen = sizeof(clientAddr);
 
@@ -144,20 +162,41 @@ namespace interface{
                     else{
                     }               
                 }
-                int recvLen = recvfrom(sockfd, buffer, 1024, 0, (struct sockaddr*)&clientAddr, &clientAddrLen);
+                int recvLen = recvfrom(sockfd, buffer, kMaxBytes, 0, (struct sockaddr*)&clientAddr, &clientAddrLen);
                 if (recvLen < 0) {
                     std::cerr << "Error receiving data" << std::endl;
                     return;
                 }
 
-                std::memcpy(data, buffer, 46*sizeof(float));
-                run_time_ = ((double*)(data))[0];
-                rpy_ = Eigen::Map<Vec3f>(data+2, 3); 
-                acc_ = Eigen::Map<Vec3f>(data+5, 3); 
-                omega_body_ = Eigen::Map<Vec3f>(data+8, 3); 
-                joint_pos_ = Eigen::Map<VecXf>(data+11, 12); 
-                joint_vel_ = Eigen::Map<VecXf>(data+23, 12); 
-                joint_tau_ = Eigen::Map<VecXf>(data+35, 12); 
+                if (static_cast<size_t>(recvLen) < kLegacyBytes) {
+                    continue;
+                }
+
+                std::memcpy(&run_time_, buffer, sizeof(double));
+                std::memcpy(state_data, buffer + sizeof(double), kStateFloatNum * sizeof(float));
+
+                rpy_ = Eigen::Map<Vec3f>(state_data + 0, 3);
+                acc_ = Eigen::Map<Vec3f>(state_data + 3, 3);
+                omega_body_ = Eigen::Map<Vec3f>(state_data + 6, 3);
+                joint_pos_ = Eigen::Map<VecXf>(state_data + 9, 12);
+                joint_vel_ = Eigen::Map<VecXf>(state_data + 21, 12);
+                joint_tau_ = Eigen::Map<VecXf>(state_data + 33, 12);
+
+                // 新封包帶 depth 時才更新 depth_img_，舊封包沿用上一幀
+                if (static_cast<size_t>(recvLen) >= kLegacyBytes + kDepthBytes) {
+                    const float* depth_ptr = reinterpret_cast<const float*>(buffer + kLegacyBytes);
+                    depth_img_ = Eigen::Map<const VecXf>(depth_ptr, kDepthElemNum);
+                    if (!depth_packet_received_) {
+                        const auto [min_it, max_it] = std::minmax_element(depth_img_.data(), depth_img_.data() + depth_img_.size());
+                        const float mean_val = std::accumulate(depth_img_.data(), depth_img_.data() + depth_img_.size(), 0.0f) /
+                                               static_cast<float>(depth_img_.size());
+                        std::cout << "[SIM DEPTH] First depth packet received: len=" << recvLen
+                                  << ", min=" << *min_it
+                                  << ", max=" << *max_it
+                                  << ", mean=" << mean_val << std::endl;
+                        depth_packet_received_ = true;
+                    }
+                }
 
                 // 打印接收到的数据
                 // std::cout << "Received data: " << run_time_ << std::endl;

@@ -43,6 +43,7 @@ namespace types{
         VecXf joint_pos;
         VecXf joint_vel;
         VecXf joint_tau;
+        VecXf depth_image; // flattened depth image (1x64x64 => 4096)
     };
 
     struct RobotAction{

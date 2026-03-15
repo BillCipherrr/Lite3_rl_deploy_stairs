@@ -106,6 +106,14 @@ public:
     virtual VecXf GetContactForce() = 0;
 
     /**
+     * @brief Get flattened depth image (1x64x64 => 4096) for PIE depth branch.
+     * @return VecXf        depth image vector. Empty means unavailable.
+     */
+    virtual VecXf GetDepthImage(){
+        return VecXf();
+    }
+
+    /**
      * @brief Get the motor temperture 
      * @return VecXf        motor temperture
      */

@@ -18,7 +18,14 @@ git clone --recurse-submodule https://github.com/DeepRoboticsLab/Lite3_rl_deploy
 
 # 编译
 ```
+mkdir build && cd build
+cmake .. -DBUILD_PLATFORM=x86 -DBUILD_SIM=ON -DSEND_REMOTE=OFF
 
+# Explanation
+# -DBUILD_PLATFORM：device platform，Ubuntu is x86，quadruped is arm
+# -DBUILD_SIM：whether or not to use simulatior, if deployed on real robots, set to OFF 
+make -j
+./rl_deploy
 ```bash
 # 运行 (打开两个终端)
 # 终端1 (pybullet)

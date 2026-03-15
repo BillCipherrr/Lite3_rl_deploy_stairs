@@ -45,6 +45,7 @@ private:
         rbs_.joint_pos    = ri_ptr_->GetJointPosition();
         rbs_.joint_vel    = ri_ptr_->GetJointVelocity();
         rbs_.joint_tau    = ri_ptr_->GetJointTorque();
+        rbs_.depth_image  = ri_ptr_->GetDepthImage();
         // static Vec3f cmd_vel;
         // Vec3f cmd_vel_input = Vec3f(uc_ptr_->GetUserCommand().forward_vel_scale, 
         //                             uc_ptr_->GetUserCommand().side_vel_scale, 
@@ -57,9 +58,29 @@ private:
         // }
         // cmd_vel+=vel_delta;           
         // rbs_.cmd_vel_normlized = cmd_vel;
-        rbs_.cmd_vel_normlized = Vec3f(uc_ptr_->GetUserCommand().forward_vel_scale, 
-                                    uc_ptr_->GetUserCommand().side_vel_scale, 
-                                    uc_ptr_->GetUserCommand().turnning_vel_scale);
+        Vec3f cmd_vel_target(uc_ptr_->GetUserCommand().forward_vel_scale,
+                             uc_ptr_->GetUserCommand().side_vel_scale,
+                             uc_ptr_->GetUserCommand().turnning_vel_scale);
+
+        // PIE validation/train commonly uses a fixed forward command (~0.5 m/s).
+        // Keep a compatible default when no user command is provided.
+        if (std::fabs(cmd_vel_target(0)) < 1e-4f &&
+            std::fabs(cmd_vel_target(1)) < 1e-4f &&
+            std::fabs(cmd_vel_target(2)) < 1e-4f) {
+            cmd_vel_target(0) = 0.625f;  // maps to 0.5 m/s when max_cmd_vel.x = 0.8
+        }
+
+        // Smooth command transitions to avoid abrupt distribution jumps at RL entry.
+        static Vec3f cmd_vel_filtered = Vec3f::Zero();
+        const Vec3f cmd_step_limit(0.01f, 0.01f, 0.01f);
+        for (int i = 0; i < 3; ++i) {
+            float delta = cmd_vel_target(i) - cmd_vel_filtered(i);
+            if (delta > cmd_step_limit(i)) delta = cmd_step_limit(i);
+            if (delta < -cmd_step_limit(i)) delta = -cmd_step_limit(i);
+            cmd_vel_filtered(i) += delta;
+        }
+
+        rbs_.cmd_vel_normlized = cmd_vel_filtered;
         
     }
 
